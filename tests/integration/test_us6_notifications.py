@@ -8,22 +8,19 @@ entrega-as ao handler do notifications ("fast-forward do broker").
 
 from __future__ import annotations
 
-import os
-
 import pytest
 from fastapi.testclient import TestClient
-
-os.environ.setdefault("JWT_SECRET", "test-secret-32-bytes-for-hs256-00")
-os.environ.setdefault("PII_ENCRYPTION_KEY", "MgBPF0RbsIxVX4Vi5ZCp0P5ylutyWhnhSeB_9xIrsMY=")
 
 from services.auth.app.core import deps as auth_deps  # noqa: E402
 from services.auth.app.main import create_test_app as auth_factory  # noqa: E402
 from services.catalog.app.core import deps as catalog_deps  # noqa: E402
 from services.catalog.app.main import create_test_app as catalog_factory  # noqa: E402
+from services.catalog.app.models.spot import Category
 from services.notifications.app.core import deps as notif_deps  # noqa: E402
 from services.notifications.app.main import create_test_app as notif_factory  # noqa: E402
 from shared.security import create_access_token  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("notification_audience")
 
 @pytest.fixture
 def services(db_session, replay):
@@ -48,19 +45,21 @@ def test_us6_notification_flow(services, replay, db_session):
     apps, auth_headers = services
     catalog, notif = apps["catalog"], apps["notifications"]
     admin = auth_headers("admin-1", "admin")
+    db_session.add(Category(id="cat-cultura", name="Cultura"))
+    db_session.commit()
+
+    from services.notifications.app.core.preferences import sync_profile
 
     # 1. turistas se inscrevem em interesses (RF37)
-    notif.put("/api/v1/subscriptions", json={"category_ids": ["cat-cultura"]},
-              headers=auth_headers("user-1"))
-    notif.put("/api/v1/subscriptions", json={"category_ids": ["cat-natureza"]},
-              headers=auth_headers("user-2"))
+    sync_profile(db_session, {"user_id": "user-1", "version": 0, "category_ids": ["cat-cultura"]})
+    sync_profile(db_session, {"user_id": "user-2", "version": 0, "category_ids": ["cat-natureza"]})
 
     # 2. catalog cadastra ponto na categoria → inscrito recebe, não-inscrito não (SC-008)
     resp = catalog.post(
         "/api/v1/tourist-spots",
         headers=admin,
         json={"name": "Teatro Amazonas", "description": "Teatro histórico", "latitude": -3.4704,
-              "longitude": -60.0238, "category_ids": ["cat-cultura"]},
+              "longitude": -60.0238, "address": "Manaus", "category_ids": ["cat-cultura"]},
     )
     assert resp.status_code == 201, resp.text
     spot_id = resp.json()["id"]
@@ -77,7 +76,8 @@ def test_us6_notification_flow(services, replay, db_session):
         "/api/v1/events",
         headers=admin,
         json={"tourist_spot_id": spot_id, "title": "Festival", "description": "d",
-              "occurs_at": "2026-10-01T20:00:00", "ticket_price": 25.0},
+              "starts_at": "2036-10-01T20:00:00",
+              "ends_at": "2036-10-01T22:00:00", "ticket_price": 25.0},
     )
     assert resp.status_code == 201, resp.text
     replay("notifications", db_session)
@@ -92,20 +92,19 @@ def test_us6_notification_flow(services, replay, db_session):
 
 
 def test_gamification_completion_notifies_tourist(db_session, replay):
-    from services.gamification.app.core import completion as completion_mod
-    from services.notifications.app.core import deps as notif_deps
+    from services.gamification.app.core.rewards import complete_if_ready
+    from services.gamification.app.models.enrollment import RouteEnrollment
+    from shared.internal_client import RouteSnapshot
 
     notif_app = notif_factory()
     notif_app.dependency_overrides[notif_deps.get_db] = lambda: db_session
     notif = TestClient(notif_app)
-
-    from services.gamification.app.models.route import Prize
-
-    prize = Prize(name="Camisa", description="d", stock_quantity=1)
-    db_session.add(prize)
+    enrollment = RouteEnrollment(user_id="user-1", route_id="r-1")
+    db_session.add(enrollment)
     db_session.flush()
-
-    completion_mod.complete_route(db_session, user_id="user-1", route_id="r-1", prize_id=prize.id)
+    route = RouteSnapshot(id="r-1", name="Rota", is_active=True, reward_amount=4, points=["a", "b"])
+    complete_if_ready(db_session, enrollment, route, {"a", "b"})
+    db_session.commit()
 
     replay("notifications", db_session)
 
@@ -114,5 +113,6 @@ def test_gamification_completion_notifies_tourist(db_session, replay):
         "/api/v1/notifications", headers={"Authorization": f"Bearer {token}"}
     ).json()["items"]
     assert len(inbox) == 1
-    assert inbox[0]["kind"] == "new_route"
-    assert "redeem_code" in inbox[0]["payload"]
+    assert inbox[0]["kind"] == "route_completed"
+    assert "r-1" in inbox[0]["payload"]
+    assert "redeem_code" not in inbox[0]["payload"]

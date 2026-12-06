@@ -1,161 +1,152 @@
-# SPD-PassaNorte — Backend
+# PassaNorte Backend
 
-Backend do sistema distribuído de gamificação do turismo de Manaus: turistas validam visitas a pontos turísticos por geolocalização, completam rotas e recebem insígnias/brindes; a prefeitura administra o catálogo e acompanha insights. Inclui chatbot de planejamento de roteiro com RAG.
+Backend de turismo gamificado de Manaus. Turistas exploram pontos e rotas, registram visitas, acumulam **guaranás** e resgatam cupons em estabelecimentos parceiros. Administradores gerenciam o catálogo e indicadores; fornecedores validam cupons do próprio parceiro.
 
-> Cada serviço tem seu próprio `README.md` em `src/services/<serviço>/`, com endpoints, comandos, variáveis de ambiente e notas de implementação.
+O núcleo funcional das **sprints S1–S6 está implementado**, sem depender do chatbot. A homologação ainda inclui envio real FCM, integração dos clientes React/Android e desempenho: o p95 local com 50 clientes foi de 1.177 ms, acima da meta de 500 ms. Consulte as [evidências da S6](docs/implementation/S6_BACKEND.md). Os clientes não fazem parte deste repositório.
 
-**Stack:** Python 3.11+ · FastAPI · SQLAlchemy 2.x · Alembic · PostgreSQL 16 (pgvector) · aio-pika (RabbitMQ) · httpx (pull) · JWT HS256 · bcrypt · Fernet · uv · Kong Gateway (DB-less) · Docker Compose
+## Funcionalidades
 
----
+- Cadastro com consentimento, perfil, interesses e autenticação JWT com papéis de turista, administrador e fornecedor.
+- Catálogo de categorias, pontos, horários, eventos e rotas; cidade e fuso configuráveis.
+- Check-in por proximidade e horário, progresso de rotas e crédito idempotente de guaranás, sem persistir o GPS do turista.
+- Saldo, resgate transacional com estoque, código/QR e validação única de cupons por parceiro.
+- Inbox, notificações por interesse, opt-out e push FCM com retry e reprocessamento auditado.
+- Indicadores por período, ranking, heatmap e distribuições de turistas distintos por país e interesses.
 
-## Arquitetura em uma página
+[S6 — notificações, push FCM e analytics: operação, testes e pendências de aceite](docs/implementation/S6_BACKEND.md)
 
-Kong Gateway na borda (porta 8000, config declarativa DB-less em `kong/kong.yml`) + 7 microsserviços + 1 banco por serviço (Princípio I — a query nunca sai do banco próprio), comunicação **REST síncrona (httpx) para consultas pull** e **RabbitMQ (aio-pika) como barramento de eventos** para os efeitos colaterais tolerantes a falhas (D-05), mais um `src/shared/` de biblioteca interna (não é um serviço). Infraestrutura inteira em Docker Compose, custo zero.
+[Integração do painel web com os serviços](docs/implementation/PANEL_FRONTEND_INTEGRATION.md)
 
-| Componente | Porta | Responsabilidade |
-|---|---|---|
-| [kong](kong/kong.yml) | 8000 | **Borda única**: roteamento `/api/v1/*`, verificação de JWT (plugin `jwt`, `key_claim_name: iss`), CORS centralizado, correlation ID (`X-Request-Id`), rate limiting, `/internal/*` sem rota (404) |
-| [rabbitmq](docker-compose.yml) | 5672 / 15672 | **Barramento de eventos** (AMQP): exchange topic `passanorte.events`; UI de gestão em `:15672` (passanorte/passanorte) |
-| [auth](src/services/auth/README.md) | 8001 | Identidade, RBAC (`admin`/`employee`/`tourist`), sessão JWT, perfis, PII criptografado (Fernet/HMAC) |
-| [catalog](src/services/catalog/README.md) | 8002 | Pontos turísticos, categorias, eventos, cronogramas, deep links |
-| [validation](src/services/validation/README.md) | 8003 | Validação de presença por geolocalização (Haversine + índice parcial único) |
-| [gamification](src/services/gamification/README.md) | 8004 | Rotas, inscrições, progresso derivado, insígnias, brindes, resgate exatamente-uma-vez |
-| [insights](src/services/insights/README.md) | 8005 | Dashboard analítico admin: heatmap, acessos, rankings, distribuições |
-| [notifications](src/services/notifications/README.md) | 8006 | Inscrições por interesse, inbox, dispatch idempotente |
-| [chatbot](src/services/chatbot/README.md) | 8007 | Chatbot de roteiro com RAG sobre o catálogo (pgvector 384d) |
+## Primeiro uso local
 
-### Eventos entre serviços (RabbitMQ, D-05)
+Pré-requisitos: **Git, uv e Docker com Compose v2**. No Windows, inicie o Docker Desktop com contêineres Linux. Após clonar o repositório, execute na raiz:
 
-Os efeitos colaterais que antes eram HTTP fire-and-forget agora são eventos publicados em `passanorte.events` (routing key = tipo) e consumidos por filas durable dentro do próprio processo FastAPI (lifespan). Falha na 1ª entrega → requeue; na redelivery → DLQ `passanorte.dlq` (visível na UI de gestão). Sem `RABBITMQ_URL`, o módulo fica **degradado**: publicação é no-op com um warn único e consumers não iniciam (dev sem docker).
-
-| Evento (routing key) | Produtor | Consumer (fila durable) |
-|---|---|---|
-| `visit.validated` | validation (`propagator.py`) | insights (`passanorte.insights.visit.validated` — fatos de visita) |
-| `access.registered` | auth (login) | insights (`passanorte.insights.access.registered` — at-least-once, analytics) |
-| `notification.dispatch` | catalog (spot/event), gamification (rota concluída) | notifications (`passanorte.notifications.dispatch` — dedup por user/kind/source) |
-| `catalog.index.refresh` | catalog (spot/event) | chatbot (`passanorte.chatbot.index.refresh` — re-embed do RAG) |
-
-- Envelope (`shared/messaging.EventEnvelope`): `{event_id, type, occurred_at, request_id, data}` — o `request_id` propaga o correlation ID entre serviços (logs JSON).
-- Entrega **at-least-once**; os consumers deduplicam (fatos por user+spot+momento, notificações por user+kind+source, índice por delete-then-insert).
-- `GET /health` continua **liveness-only** (sem ping do broker): queda do RabbitMQ não derruba os healthchecks dos serviços; a reconexão é automática (`RobustConnection`).
-
-### `src/shared/` (biblioteca interna)
-
-- `app.py` — app factory: prefixo `/api/v1`, `GET /health` (liveness, sem ping de banco), middleware de correlation ID, handlers de erro, lifespan do barramento AMQP
-- `errors.py` — envelope único `{"error": {code, message, details}}` + header `X-Request-Id` em toda resposta; 500 nunca vaza detalhes
-- `logging.py` — log JSON por linha com `request_id`; `X-Request-Id` gerado pelo Kong na borda ou herdado do cliente, propagado ao serviço
-- `security.py` — JWT HS256 (access 15 min / refresh 7 dias), bcrypt (rounds 12), Fernet para PII, HMAC-SHA256 para unicidade de documento
-- `db.py` — `Base` compartilhado, engine por request (com `pool_pre_ping`), um database por serviço; `service_session_factory()` cacheada para os consumers
-- `messaging.py` — barramento RabbitMQ (aio-pika): envelope de eventos, `publish()` sync nunca-bloqueante, consumers com requeue/DLQ, seam de teste `set_publisher`
-- `audit.py` / `audit_model.py` — `AuditLog` declarado uma vez, reexportado; auditoria gravada na mesma transação da ação
-- `*_client.py` — wrappers de publicação de eventos (notifications, tracking de insights, chatbot): mesmas assinaturas do antigo HTTP fire-and-forget, agora via `messaging.publish`
-
-Defesa em profundidade: o Kong valida a assinatura/expiração dos JWTs na borda (single Consumer casando o claim `iss`) e cada serviço repete a verificação de tipo de token e papéis com `require_role`. `/internal/*` não tem autenticação entre serviços — a proteção é a ausência de rota no Kong (404) e a rede interna. Rotas públicas (cadastro, login, leitura do catálogo, `GET /routes`) passam pela borda sem token; `POST /categories`/`POST /events` e demais escritas exigem JWT no Kong e são filtradas por papel no serviço.
-
-> **Nota sobre o envelope de erro na borda:** respostas geradas no próprio Kong (401 de token inválido, 404 de rota desconhecida, 429 de rate limit, 502/504 de serviço indisponível/timeout) usam o formato do Kong (`{"message": ...}`), não o envelope `{"error": {code, message, details}}` do projeto — o `X-Request-Id` continua presente em todas. Clientes devem ramificar por HTTP status quando a resposta não tem a chave `error`.
-
----
-
-## Pré-requisitos
-
-- [uv](https://docs.astral.sh/uv/) 0.12+
-- Docker Compose (para banco e serviços)
-- Python 3.11+
-
-## Como rodar
-
-### Com Docker Compose (recomendado)
-
-```bash
-docker compose up --build
+```powershell
+Copy-Item .env.example .env
+uv sync --frozen
+uv run --frozen python scripts/bootstrap.py
 ```
 
-Sobe o Postgres (`pgvector/pgvector:pg16`), o RabbitMQ (`rabbitmq:3.13-management-alpine`, AMQP :5672 + UI :15672), o Kong (`kong:3.9`, DB-less) e os 7 microsserviços (portas 8001–8007). O script `scripts/init-databases.sh` cria automaticamente os 7 databases (`passanorte_auth`, `passanorte_catalog`, ...) e a extensão `vector` no banco do chatbot.
+Em Linux/macOS, use `cp .env.example .env`. Preserve um `.env` existente. O bootstrap gera segredos, constrói as imagens, provisiona banco e permissões, aplica migrations, cria o administrador e verifica a API via Kong. Firebase e Supabase são opcionais para o uso local.
 
-Borda única em `http://localhost:8000/api/v1/...` — os clientes só precisam desse endereço (o Kong não serve `/docs`; cada serviço mantém o próprio em `http://localhost:<porta>/docs`, exposto apenas no loopback). A config declarativa do Kong (`kong/kong.yml`) renderiza `JWT_SECRET`/`JWT_ISSUER` do `.env` no boot via `kong/entrypoint-render.sh`.
+1. Abra [Swagger do Auth](https://localhost:8443/docs/auth) e confie no certificado local de desenvolvimento.
+2. Execute `POST /api/v1/session` com `admin@example.com` e a senha do arquivo `secrets/admin-password`.
+3. Use o `access_token` em **Authorize**. Para testar saldo, visitas e resgates, cadastre um turista em `POST /api/v1/tourists` e entre com essa conta.
+4. Acesse os demais contratos em `/docs/{serviço}` e `/openapi/{serviço}.json`, usando os nomes da tabela de serviços abaixo. Swagger fica disponível somente em desenvolvimento.
 
-### Desenvolvimento local (sem Docker)
+### Configuração e operação
 
-1. Suba apenas o banco e crie os databases:
+O `.env` controla a interpolação do Compose; as variáveis repassadas aos contêineres estão declaradas em [compose.yaml](compose.yaml).
 
-   ```bash
-   docker compose up db -d
-   ```
+| Variável | Padrão / finalidade |
+| --- | --- |
+| `APP_ENV` | `development` no ambiente local |
+| `ADMIN_EMAIL` | `admin@example.com`; definir antes da primeira inicialização |
+| `SECRETS_DIR` | `./secrets`; credenciais, certificados e chaves |
+| `EDGE_PUBLIC_URL`, `EDGE_CORS_ORIGIN` | `https://localhost:8443`; URL da API e origem permitida |
+| `DEPLOYMENT_CITY`, `DEPLOYMENT_TIMEZONE` | `Manaus`, `America/Manaus` |
+| `ACCESS_TOKEN_MINUTES`, `REFRESH_TOKEN_DAYS` | Sessões de 15 minutos / 7 dias |
+| `PUSH_PROVIDER` | `disabled`; ativação FCM descrita abaixo |
 
-2. Instale as dependências e rode um serviço (ex.: auth):
+Segredos são montados por serviço e não devem ser versionados. Preserve as chaves de cifragem junto dos backups. O bootstrap reutiliza um diretório de segredos existente e exige que esteja completo; instalações anteriores à S6 devem seguir o [procedimento de upgrade](docs/implementation/S6_BACKEND.md).
 
-   ```bash
-   uv sync
-   uv run uvicorn services.auth.app.main:app --port 8001
-   ```
-
-   Cada serviço resolve seu banco por `DATABASE_URL` (ex.: `postgresql://passanorte:passanorte@localhost:5432/passanorte_auth`; sem a variável, cai em `sqlite:///./dev.db`). A raiz de imports é `src/` (`services.*` e `shared.*`).
-
-3. Credencial inicial de admin (RF01):
-
-   ```bash
-   uv run python scripts/create_admin.py --email admin@passanorte.com --password '...'
-   # sem --password, gera uma senha forte aleatória e a imprime
-   ```
-
-   No docker compose isso roda sozinho: o serviço one-shot `seed` (depende do
-   `migrate`) cria `ADMIN_EMAIL` (default `admin@passanorte.com`) com
-   `ADMIN_PASSWORD` — se vazia, gera uma aleatória e imprime nos logs do
-   container. Idempotente (`--if-missing`): nada faz se o admin já existir.
-
-### Variáveis de ambiente
-
-Compartilhadas por todos os serviços (ver `docker-compose.yml`; há um `.env.example` na raiz):
-
-| Variável | Uso | Default |
-|---|---|---|
-| `DATABASE_URL` | Postgres do serviço | obrigatória em produção (sem ela cai em SQLite silenciosamente) |
-| `JWT_SECRET` | assinatura/validação de tokens, compartilhado (serviços + Kong) | compose: `change-me-in-production`; código: default de desenvolvimento |
-| `JWT_ISSUER` | claim `iss` dos JWTs; deve casar com a credencial do Consumer no `kong/kong.yml` | `passanorte` |
-| `PII_ENCRYPTION_KEY` | criptografia de PII (CPF/passaporte, Fernet) **e** chave do HMAC de unicidade; se definida mas **vazia**, a importação de `shared.security` falha | sem ela, uma chave **efêmera** é gerada a cada processo (dados ficam irrecuperáveis em restart) |
-| `<SERVIÇO>_SERVICE_URL` | URL base de cada serviço p/ consultas REST inter-serviço (pull) | fallback `http://localhost:<porta>` |
-| `RABBITMQ_URL` | barramento de eventos entre serviços (D-05); compose fixa `amqp://passanorte:passanorte@rabbitmq:5672/`. **Vazio = degradado** (publicação no-op com warn 1 vez, consumers não rodam) | compose define sempre; dev sem docker: vazio |
-| `ACCESS_TOKEN_MINUTES` / `REFRESH_TOKEN_DAYS` | validade dos JWTs (compartilhadas via `shared/security`) | `15` / `7` |
-| `LLM_PROVIDER` | provider do chatbot: `stub` \| `gemini` \| `ollama` | `stub` |
-| `LLM_GEMINI_API_KEY` / `LLM_OLLAMA_URL` / `LLM_OLLAMA_MODEL` | credenciais do provider escolhido | ollama: `http://localhost:11434`, modelo `llama3.1` |
-
-> O compose repassa ao container do chatbot apenas `LLM_PROVIDER` — as credenciais do provider (`LLM_GEMINI_API_KEY`, `LLM_OLLAMA_*`) precisam ser injetadas à parte em produção.
->
-> **Cuidado:** o `.env.example` atual usa os nomes `GEMINI_API_KEY` e `OLLAMA_BASE_URL`, que o código **não lê** (os nomes válidos são `LLM_GEMINI_API_KEY` e `LLM_OLLAMA_URL`); `TOLERANCE_RADIUS_DEFAULT_M` também não é lida (o raio de tolerância vive no catalog, por ponto).
-
-> **Nota sobre migrations:** cada serviço tem scaffold Alembic (`alembic/env.py`) e a migração inicial já gerada em `alembic/versions/`. Os `app/models/__init__.py` importam os modelos para registrá-los no metadata do Alembic — novos modelos precisam ser adicionados lá. Em dev, o schema é criado via `Base.metadata.create_all` pelos testes; para (re)gerar migrações use `scripts/generate_migrations.sh [serviço...] [-m "mensagem"]` — por padrão compara os modelos contra um banco SQLite vazio temporário, ou use `--database-url 'postgresql://...passanorte_{svc}'` para dif contra o Postgres (migrações incrementais).
-
----
-
-## Testes e qualidade
-
-```bash
-uv run pytest                 # unit, integration e contract (pytest-asyncio, modo auto)
-uv run pytest --cov           # cobertura (fontes: src/services, src/shared)
-uv run ruff check .           # lint (line-length 120)
-uv run ruff format .
-uv run mypy src               # type check (namespace packages, alembic excluído)
+```powershell
+docker compose ps -a
+docker compose logs --tail 100 auth catalog gamification benefits insights notifications
+docker compose logs provision migrate seed
+docker compose down
 ```
 
-Os testes de contrato cobrem os 7 user stories (`tests/contract/test_*_us*.py`); os de integração exercem as jornadas completas (turista, admin, visitas, gamificação, insights, notificações, chatbot); os unit cobrem invariantes (RBAC, Haversine, sessão, RAG, invariants de gamificação). O Kong não participa dos testes em processo — a config é validada no boot (`kong config parse`, ver abaixo).
+`down` preserva os dados PostgreSQL/RabbitMQ. Para iniciar novamente, execute o bootstrap. Para **apagar os dados locais**, use `uv run --frozen python scripts/bootstrap.py --reset-data`; as chaves são preservadas.
 
----
+## Arquitetura e serviços
 
-## Estrutura do repositório
+**Python 3.11 · FastAPI · SQLAlchemy · Alembic · PostgreSQL 16/pgvector · RabbitMQ · Kong.** Um banco PostgreSQL, com schemas e credenciais separados por domínio. HTTP interno autenticado e eventos com outbox/inbox persistentes permitem recuperação e deduplicação. Kong concentra HTTPS, JWT, CORS e rate limit; apenas a porta local **8443** é publicada.
 
+```mermaid
+flowchart LR
+    Clientes[Android / Painel web] --> Kong
+    Kong --> APIs[Seis APIs FastAPI]
+    APIs --> DB[(PostgreSQL por domínio)]
+    APIs <--> Broker[RabbitMQ]
+    APIs --> FCM[FCM opcional]
 ```
-├── docker-compose.yml        # Postgres (pgvector) + RabbitMQ (:5672) + Kong :8000 + 7 serviços, portas 8001–8007
-├── Dockerfile                # imagem única uv + python3.11-slim (comando por serviço no compose)
-├── .env.example              # variáveis compartilhadas (ver caveat sobre nomes do provider acima)
-├── kong/
-│   ├── kong.yml              # config declarativa DB-less do gateway (rotas, plugins, Consumer jwt)
-│   └── entrypoint-render.sh  # injeta JWT_SECRET/JWT_ISSUER do .env no boot
-├── scripts/
-│   ├── init-databases.sh     # cria 7 databases + ext. vector (roda no init do Postgres)
-│   └── create_admin.py       # credencial inicial do admin (RF01)
-├── src/
-│   ├── shared/               # biblioteca interna (não é serviço): app factory, security, db, erros, logging, audit, barramento RabbitMQ
-│   └── services/             # 7 microsserviços de domínio, cada um com app/, alembic/ e README.md
-├── specs/                    # contratos REST por user story (specs/001-passaporte-turistico-backend)
-└── tests/                    # unit / integration / contract
+
+| Serviço | Porta interna | Responsabilidade |
+| --- | --- | --- |
+| `auth` | 8001 | Identidade, sessões, perfis, interesses e usuários do painel |
+| `catalog` | 8002 | Categorias, pontos, horários, eventos e rotas |
+| `gamification` | 8004 | Check-ins, inscrições, progresso e coordenação de recompensas |
+| `insights` | 8005 | Projeções e indicadores administrativos |
+| `notifications` | 8006 | Inbox, preferências, dispositivos e worker push |
+| `benefits` | 8008 | Parceiros, saldo, lançamentos, cupons e validação |
+
+`validation` integra o processo de Gamification. O serviço legado `chatbot` (8007) é opcional, sob o perfil Compose `chatbot`; RAG/Ollama das S7/S8 permanece fora do núcleo entregue. Consumers e workers rodam dentro dos processos das APIs. `/health` e `/ready` são verificações internas de saúde e dependências.
+
+## Endpoints
+
+Base local: `https://localhost:8443/api/v1`. Rotas protegidas usam `Authorization: Bearer <access_token>`. A tabela agrupa as operações públicas; o Swagger detalha corpos, filtros e permissões. `{id}` representa o identificador correspondente.
+
+| Serviço | Métodos e rotas |
+| --- | --- |
+| Auth | `POST /tourists`; `POST /session`; `POST /session/refresh`; `DELETE /session` |
+| Auth | `GET/PATCH /me`; `GET/PUT /me/interests`; `GET/POST /panel/users`; `PATCH/DELETE /panel/users/{id}` |
+| Catalog | `GET /categories`; `GET/POST /tourist-spots`; `GET/PATCH/DELETE /tourist-spots/{id}` |
+| Catalog | `GET /tourist-spots/{id}/external-links`; `PUT /tourist-spots/{id}/schedule`; `PATCH /tourist-spots/{id}/status`; `GET /admin/tourist-spots[/{id}]` |
+| Catalog | `GET/POST /events`; `PATCH/DELETE /events/{id}`; `GET /admin/events` |
+| Catalog | `GET/POST /routes`; `GET/PATCH/DELETE /routes/{id}`; `GET /admin/routes` |
+| Gamification | `GET/POST /visits`; `GET /visits/{spot_id}`; `POST/DELETE /routes/{id}/enrollments`; `GET /enrollments`; `GET/DELETE /enrollments/{id}` |
+| Gamification | `GET /reward-operations/{id}`; `POST /reward-operations/{id}/retry` |
+| Benefits | `GET/POST /partners`; `GET/PATCH/DELETE /partners/{id}`; `GET /me/balance` |
+| Benefits | `GET/POST /coupons`; `GET/PATCH/DELETE /coupons/{id}`; `GET /admin/coupons`; `POST /coupons/{id}/redemptions`; `GET /me/coupons`; `POST /coupon-validations` |
+| Insights | `GET /dashboard/summary`; `GET /accesses`; `GET /heatmap`; `GET /rankings/tourist-spots`; `GET /distributions/country-of-origin`; `GET /distributions/interests` |
+| Notifications | `GET /notifications`; `PATCH /notifications/{id}/read`; `GET /subscriptions`; `GET/PUT /notification-preferences`; `GET/POST /devices`; `DELETE /devices/{id}` |
+| Notifications | `GET /admin/push/status`; `GET /admin/push/dead-letters`; `POST /admin/push/dead-letters/{id}/retry` |
+
+As consultas administrativas de Insights aceitam `period=day|week|month|year|custom|all`; `custom` exige `from` e `to`. Resgates exigem `Idempotency-Key`. `PUT /subscriptions` foi descontinuado (410): interesses são alterados em `/me/interests`. Rotas `/internal/*` não são expostas pelo gateway.
+
+## Qualidade e testes
+
+```powershell
+uv run --frozen ruff check src tests scripts
+uv run --frozen mypy src
+uv run --frozen pytest -q
+uv run --frozen python scripts/smoke_s2.py --email admin@example.com --s3
 ```
+
+A [CI](.github/workflows/ci.yml) também verifica lock, segredos, build, migração até S6, jornadas integradas, recuperação, concorrência, reconciliação e backup/restore. Os smokes criam dados fictícios; use desenvolvimento ou homologação. Aceite de push real e desempenho é separado.
+
+## Próximos passos: Render, Firebase e Supabase
+
+A hospedagem **ainda não está configurada**. Topologia proposta: **Render para Kong e APIs, PostgreSQL gerenciado, RabbitMQ persistente e Firebase para push**. O Compose atual é a referência local, não uma configuração pronta de deploy no Render.
+
+1. **Serviços:** criar Kong como Web Service e as seis APIs como Private Services na mesma região. Usar Docker e os comandos Uvicorn do Compose; adaptar DNS interno, listener público à variável `PORT` e terminação TLS. O script `kong/entrypoint-render.sh` renderiza configuração do Kong; seu nome não indica integração com a plataforma Render. [Web Services](https://render.com/docs/web-services), [Private Services](https://render.com/docs/private-services).
+2. **Dados:** usar Render Postgres com pgvector e RabbitMQ gerenciado ou privado com disco persistente. Dimensionar conexões e recursos; discos persistentes exigem serviço pago. [Extensões PostgreSQL](https://render.com/docs/postgresql-extensions), [discos](https://render.com/docs/disks).
+3. **Provisionamento:** adaptar `scripts/provision_database.py`, que fixa host `db`, banco e usuário `passanorte`, e validar permissões do banco gerenciado. Executar provisionamento, migrations e criação do administrador em sequência controlada antes do tráfego.
+4. **Produção:** configurar `APP_ENV=production`, domínio/CORS, URLs privadas, TLS das conexões e arquivos secretos da plataforma. Manter separação runtime/migrator, chaves estáveis, backups, monitoramento e verificação de `/ready`.
+5. **Homologação:** testar jornadas, restauração e carga no ambiente hospedado; comprovar envio FCM e recepção no Android.
+
+### Firebase: push Android
+
+O adaptador **FCM HTTP v1 já está implementado**. Crie o projeto, habilite a API, cadastre o app Android e gere uma credencial de conta de serviço para o backend. O Android registra/renova seu token em `/devices`, trata mensagens de dados e deduplica por `notification_id`. A autenticação de usuários permanece no Auth do PassaNorte. [Documentação FCM](https://firebase.google.com/docs/cloud-messaging/server-environment).
+
+Para ativar localmente com credencial e dispositivo de teste válidos:
+
+```powershell
+$env:FCM_CREDENTIALS_PATH = 'C:/credenciais/firebase-service-account.json'
+docker compose -f compose.yaml -f compose.fcm.yaml up -d --build --wait notifications
+```
+
+No Render, use `PUSH_PROVIDER=fcm` e `FCM_CREDENTIALS_FILE` apontando para o arquivo secreto montado. A chave do servidor nunca vai para o app ou Git; `google-services.json` é a configuração do Android, não a credencial do backend.
+
+### Supabase: alternativa de PostgreSQL
+
+Supabase pode ser combinado com Render e Firebase, mas requer adaptação: **o schema `auth` do Supabase conflita com o Auth do PassaNorte**. Renomeie/isole o schema da aplicação e ajuste migrations e privilégios antes de executar o provisionador. [Arquitetura Auth](https://supabase.com/docs/guides/auth/architecture).
+
+Revise TLS, limites de conexões e conectividade IPv4/IPv6; prefira conexão direta para migrations/backup e avalie pooler em modo sessão para processos persistentes. Supabase não substitui RabbitMQ; Firebase continua responsável pelo push. [Conexões PostgreSQL](https://supabase.com/docs/guides/database/connecting-to-postgres).
+
+## Documentação
+
+- [Planejamento e requisitos](docs/planning/PASSANORTE_IMPLEMENTATION_PLAN.md)
+- [Arquitetura e limites dos serviços](docs/architecture/ADR-002-S2-service-boundaries.md) · [Segurança](docs/architecture/ADR-001-S1-security.md)
+- [S3: identidade e catálogo](docs/implementation/S3_BACKEND.md) · [S4: visitas e recompensas](docs/implementation/S4_BACKEND.md) · [S5: cupons](docs/implementation/S5_BACKEND.md) · [S6: notificações e analytics](docs/implementation/S6_BACKEND.md)

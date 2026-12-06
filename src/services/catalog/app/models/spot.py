@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import enum
 import uuid
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     Boolean,
@@ -21,7 +22,11 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from shared.db import Base
+from services.catalog.app.db import Base
+
+
+def _now():
+    return datetime.now(UTC)
 
 
 class SpotStatus(str, enum.Enum):
@@ -46,13 +51,19 @@ class TouristSpot(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(String(2000), nullable=False)
+    address: Mapped[str | None] = mapped_column(String(500))
+    image_url: Mapped[str | None] = mapped_column(String(2048))
+    duration_minutes: Mapped[int | None] = mapped_column(Integer)
     latitude: Mapped[float] = mapped_column(Numeric(10, 7), nullable=False)
     longitude: Mapped[float] = mapped_column(Numeric(10, 7), nullable=False)
     status: Mapped[SpotStatus] = mapped_column(
         Enum(SpotStatus, name="spot_status"), nullable=False, default=SpotStatus.open
     )
-    tolerance_radius_m: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    tolerance_radius_m: Mapped[int | None] = mapped_column(Integer)
     is_removed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Exposição do painel (createdAt/updatedAt do contrato SpotView)
+    created_at: Mapped[object] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[object] = mapped_column(DateTime, default=_now, onupdate=_now)
 
     categories: Mapped[list[SpotCategory]] = relationship(back_populates="spot")
     schedule: Mapped[list[OpeningSchedule]] = relationship(back_populates="spot")
@@ -94,6 +105,7 @@ class Event(Base):
     tourist_spot_id: Mapped[str] = mapped_column(String(36), ForeignKey("tourist_spots.id"), index=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(String(2000), nullable=False)
-    occurs_at: Mapped[str] = mapped_column(DateTime, nullable=False)
+    occurs_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime)
     ticket_price: Mapped[float] = mapped_column(Numeric(10, 2), nullable=False)
     spot: Mapped[TouristSpot] = relationship(back_populates="events")
